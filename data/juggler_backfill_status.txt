@@ -1,2 +1,3 @@
-state=complete
-updated_at=2026-12-17T20:56:19Z
+state=running
+batch=0
+updated_at=2026-12-17T23:03:15Z
