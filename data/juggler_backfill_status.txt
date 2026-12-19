@@ -1,5 +1,2 @@
-state=running
-batch=2
-rows_before=172048
-rows_after=172048
-updated_at=2026-12-19T22:46:07Z
+state=complete
+updated_at=2026-12-19T22:46:11Z
