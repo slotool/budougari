@@ -21,6 +21,14 @@ on:
     paths:
       - "juggler_daily.py"
       - "test_juggler_daily.py"
+      - "hall_learning.py"
+      - "test_hall_learning.py"
+      - "test_repair_history.py"
+      - ".github/workflows/juggler-daily.yml"
+      - "repair_history.py"
+      - "latest_grape_report_impl.py"
+      - "grape_formula.py"
+      - "grape_history_report.py"
       - "config.json"
   schedule:
     # Keep a 30-minute offset from latest-grapes. GitHub may delay scheduled
@@ -52,10 +60,14 @@ jobs:
           python-version: "3.12"
 
       - name: Run unit tests
-        run: python -m unittest test_juggler_daily.py
+        run: python -m unittest discover -v
 
       - name: Collect and checkpoint history in batches
         shell: bash
+        env:
+          DELAY: ${{ inputs.delay_seconds || '5' }}
+          BACKFILL_DAYS: ${{ inputs.backfill_days || '365' }}
+          BATCH_SIZE: ${{ inputs.max_new_reports || '50' }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -68,7 +80,7 @@ jobs:
             git add "${status_file}"
             if ! git diff --cached --quiet; then
               git commit -m "${message}"
-              git pull --rebase -X theirs
+              git pull --rebase
               git push
             fi
           }
@@ -109,15 +121,20 @@ jobs:
               "${batch}" "${before}" "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" > "${status_file}"
             commit_status "Start Juggler backfill batch ${batch}"
 
+            python repair_history.py --delay "${DELAY}" --max-reports "${BATCH_SIZE}"
             python juggler_daily.py \
-              --delay "${{ github.event.inputs.delay_seconds || '5' }}" \
-              --backfill-days "${{ github.event.inputs.backfill_days || '365' }}" \
-              --max-new-reports "${{ github.event.inputs.max_new_reports || '50' }}" \
+              --delay "${DELAY}" --backfill-days "${BACKFILL_DAYS}" --max-new-reports "${BATCH_SIZE}" \
               2>&1 | tee "${log_file}"
+            if ! git diff --quiet -- data/grape_history.csv; then
+              python grape_history_report.py --skip-fetch
+              git add reports/grape_history_analysis.md site/grape_history_analysis.html
+            fi
             python build_site.py
             after=$(wc -l < data/juggler_history.csv)
 
             git add data/juggler_history.csv data/juggler_predictions.csv
+            git add data/grape_history.csv data/history_repair_status.json data/hall_model_validation.json
+            git add data/hall_model_predictions.csv data/hall_legacy_predictions.csv
             git add data/juggler_catalog_debug.json
             git add data/juggler_report_catalog.json
             git add "${status_file}"
@@ -128,18 +145,26 @@ jobs:
             git add "${status_file}"
             if ! git diff --cached --quiet; then
               git commit -m "Backfill Juggler history batch ${batch}"
-              git pull --rebase -X theirs
+              git pull --rebase
               git push
             fi
 
             echo "batch=${batch} rows_before=${before} rows_after=${after}"
-            if [[ "${after}" -le "${before}" ]]; then
+            pending=$(python -c "import json; s=json.load(open('data/history_repair_status.json')); print(s['total_reports']-s['processed'])")
+            repaired=$(python -c "import json; print(json.load(open('data/history_repair_status.json'))['processed'])")
+            if [[ "${after}" -le "${before}" && ( "${pending}" -eq 0 || "${repaired}" -eq 0 ) ]]; then
               break
             fi
           done
 
           trap - ERR
-          printf 'state=complete\nupdated_at=%s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" > "${status_file}"
+          remaining=$(python -c "import juggler_daily as d; print(len(d.incomplete_hall_dates(d.load_history())))")
+          state=complete
+          if [[ "${remaining}" -gt 0 || "${pending}" -gt 0 ]] || grep -q '^incomplete catalog:' "${log_file}"; then
+            state=partial
+            echo "::warning::Unresolved reports remain. See the backfill log and history_repair_status.json."
+          fi
+          printf 'state=%s\nincomplete_hall_dates=%s\nupdated_at=%s\n' "${state}" "${remaining}" "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" > "${status_file}"
           commit_status "Complete checkpointed Juggler backfill"
 
       - uses: actions/configure-pages@v5

@@ -9,16 +9,20 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 
 import grape_history_report as collector
 import latest_grape_report_impl as report
+import hall_learning
 
 
 JST = report.JST
 SOURCE_HISTORY = Path("data/grape_history.csv")
 HISTORY_CSV = Path("data/juggler_history.csv")
 PREDICTIONS_CSV = Path("data/juggler_predictions.csv")
+TRIAL_CSV = Path("data/hall_model_predictions.csv")
+CONTROL_CSV = Path("data/hall_legacy_predictions.csv")
 CATALOG_DEBUG_JSON = Path("data/juggler_catalog_debug.json")
 REPORT_CATALOG_JSON = Path("data/juggler_report_catalog.json")
 FAILED_PAGE_HTML = Path("data/juggler_failed_page.html")
@@ -27,10 +31,11 @@ ANALYSIS_MD = Path("reports/juggler_analysis.md")
 PICKS_MD = Path("reports/juggler_picks.md")
 ANALYSIS_HTML = Path("site/juggler_analysis.html")
 PICKS_HTML = Path("site/juggler_picks.html")
+VALIDATION_JSON = Path("data/hall_model_validation.json")
 
 HISTORY_FIELDS = [
     "hall", "date", "label", "report_url", "machine", "unit", "games", "diff",
-    "bb", "rb", "payout_rate", "low_activity", "hit", "collected_at",
+    "bb", "rb", "payout_rate", "low_activity", "hit", "collected_at", "diff_status",
 ]
 PREDICTION_FIELDS = [
     "prediction_date", "hall", "machine", "unit", "rank", "score", "reasons",
@@ -131,9 +136,24 @@ def is_hit(games: int, diff: int, bb: int | None = None, rb: int | None = None) 
     return int(games >= HIT_MIN_GAMES and diff >= HIT_MIN_DIFF)
 
 
-def normalize(raw: dict[str, object], collected_at: str | None = None) -> dict[str, object]:
-    games = integer(raw.get("games"))
-    diff = integer(raw.get("diff"))
+def normalize(raw: dict[str, object], collected_at: str | None = None,
+              *, from_source: bool = False) -> dict[str, object]:
+    games = report.parse_int(raw.get("games"))
+    if games is not None and games < 0:
+        games = None
+    diff = report.parse_int(raw.get("diff"))
+    status = str(raw.get("diff_status", ""))
+    if games == 0:
+        diff, status = 0, "no_play"
+    elif from_source and diff is not None:
+        status = "reported"
+    elif diff == 0 and status != "reported":
+        # Older releases converted absent losses to zero. Recheck these values.
+        diff, status = None, "legacy_zero"
+    elif diff is None:
+        status = "legacy_zero" if status == "legacy_zero" else "missing"
+    else:
+        status = "reported"
     bb = None if raw.get("bb") in (None, "") else integer(raw.get("bb"))
     rb = None if raw.get("rb") in (None, "") else integer(raw.get("rb"))
     return {
@@ -143,14 +163,15 @@ def normalize(raw: dict[str, object], collected_at: str | None = None) -> dict[s
         "report_url": str(raw.get("report_url", "")),
         "machine": str(raw.get("machine", "")),
         "unit": str(integer(raw.get("unit"))),
-        "games": games,
-        "diff": diff,
+        "games": games if games is not None else "",
+        "diff": diff if diff is not None else "",
         "bb": "" if bb is None else bb,
         "rb": "" if rb is None else rb,
-        "payout_rate": f"{payout_rate(games, diff, raw.get('payout_rate')):.1f}",
-        "low_activity": int(games < 100),
-        "hit": is_hit(games, diff, bb, rb),
+        "payout_rate": f"{payout_rate(games, diff, raw.get('payout_rate')):.1f}" if games is not None and diff is not None else "",
+        "low_activity": int(games < 100) if games is not None else "",
+        "hit": is_hit(games, diff, bb, rb) if games is not None and diff is not None else "",
         "collected_at": collected_at or str(raw.get("collected_at", "")),
+        "diff_status": status,
     }
 
 
@@ -167,14 +188,38 @@ def read_csv(path: Path) -> list[dict[str, str]]:
 
 def load_history() -> dict[tuple[str, str, str, str], dict[str, object]]:
     source = HISTORY_CSV if HISTORY_CSV.exists() else SOURCE_HISTORY
-    return {history_key(row): normalize(row) for row in read_csv(source)}
+    rows = {history_key(row): normalize(row, from_source=source == SOURCE_HISTORY) for row in read_csv(source)}
+    # Grape history only saved rows with an actual numeric diff. It can verify
+    # genuine zeroes and restore BB/RB omitted by summary-only backfills.
+    for raw in read_csv(SOURCE_HISTORY):
+        old = rows.get(history_key(raw))
+        if old is None or old["games"] != report.parse_int(raw.get("games")):
+            continue
+        if old["diff"] != "" and old["diff"] != report.parse_int(raw.get("diff")):
+            continue
+        for field in ("bb", "rb", "label", "report_url"):
+            if old.get(field) in (None, "") and raw.get(field) not in (None, ""):
+                old[field] = raw[field]
+        if old["diff_status"] in ("legacy_zero", "missing") and report.parse_int(raw.get("diff")) is not None:
+            rows[history_key(raw)] = normalize({**old, "diff": raw["diff"], "payout_rate": raw.get("payout_rate", "")}, from_source=True)
+    return rows
 
 
 def add_latest_export(rows: dict[tuple[str, str, str, str], dict[str, object]]) -> None:
     stamp = datetime.now(JST).strftime("%Y-%m-%d %H:%M:%S%z")
+    grouped = defaultdict(list)
     for raw in read_csv(LATEST_CSV):
-        out = normalize(raw, stamp)
-        rows[history_key(out)] = out
+        grouped[raw["hall"], raw["date"]].append(raw)
+    for batch in grouped.values():
+        # Never import only the winning rows from a partial hall-day.
+        if report.missing_diff_rows([normalize(r, from_source=True) for r in batch]):
+            continue
+        for raw in batch:
+            old = rows.get(history_key(raw), {})
+            merged = {**old, **{key: value for key, value in raw.items() if value not in (None, "")}}
+            out = normalize(merged, stamp, from_source=True)
+            if any(str(out[k]) != str(old.get(k, "")) for k in HISTORY_FIELDS if k != "collected_at"):
+                rows[history_key(out)] = out
 
 
 def add_collected_result(
@@ -182,6 +227,7 @@ def add_collected_result(
     result: dict[str, object],
 ) -> None:
     latest = result["latest"]
+    report.require_complete_diffs(result["rows"], str(latest["url"]))
     stamp = datetime.now(JST).strftime("%Y-%m-%d %H:%M:%S%z")
     for raw in result["rows"]:
         enriched = dict(raw)
@@ -191,7 +237,9 @@ def add_collected_result(
             "label": latest["label"],
             "report_url": latest["url"],
         })
-        out = normalize(enriched, stamp)
+        old = rows.get(history_key(enriched), {})
+        enriched = {**old, **{key: value for key, value in enriched.items() if value not in (None, "")}}
+        out = normalize(enriched, stamp, from_source=True)
         rows[history_key(out)] = out
 
 
@@ -201,14 +249,13 @@ def collect_summary_report(
     latest: dict[str, object],
 ) -> dict[str, object]:
     report_url = f"{str(latest['url']).rstrip('/')}/"
-    # Min-repo can return an empty page when the filtered table is opened
-    # directly. Open the normal report first so its browsing cookie is set.
-    landing_source = client.fetch(report_url)
-    if not landing_source.strip():
-        raise RuntimeError(f"通常レポートが空です: {report_url}")
     all_url = f"{report_url}?kishu=all&sort=num"
     source = client.fetch(all_url)
     rows = report.parse_all_units(source)
+    if not rows:
+        client.fetch(report_url)
+        source = client.fetch(all_url)
+        rows = report.parse_all_units(source)
     if not rows:
         FAILED_PAGE_HTML.write_text(source, encoding="utf-8")
         headers = [
@@ -217,6 +264,8 @@ def collect_summary_report(
             if table
         ]
         raise RuntimeError(f"ジャグラー行が0件です: {all_url} / headers={headers[:8]}")
+    report.fill_missing_diffs(client, latest, rows)
+    report.require_complete_diffs(rows, all_url)
     return {"hall": hall["name"], "latest": latest, "rows": rows}
 
 
@@ -250,9 +299,13 @@ def list_reports_catalog(
 ) -> tuple[list[dict[str, object]], dict[str, object]]:
     """List the full lookback window; the hall tag HTML only exposes its first page."""
     since = today - timedelta(days=days)
-    source = client.fetch(hall["tag_url"])
     found_by_id: dict[str, dict[str, object]] = {}
-    first_page = parse_catalog_page(source, hall, today)
+    for attempt in range(3):
+        source = client.fetch(hall["tag_url"])
+        first_page = parse_catalog_page(source, hall, today)
+        if first_page:
+            break
+        print(f"掲載一覧が空です {hall['name']} ({attempt + 1}/3)")
     if not first_page:
         raise RuntimeError(f"過去一覧が0件です（空ページ・アクセス制限の可能性）: {hall['tag_url']}")
     for item in first_page:
@@ -345,7 +398,8 @@ def collect_missing(
 ) -> int:
     client = report.MinRepoClient(delay_seconds=delay)
     today = datetime.now(JST).date()
-    existing_dates = {(str(r["hall"]), str(r["date"])) for r in rows.values()}
+    incomplete_dates = incomplete_hall_dates(rows)
+    existing_dates = {(str(r["hall"]), str(r["date"])) for r in rows.values()} - incomplete_dates
     candidates: list[tuple[dict[str, str], dict[str, object]]] = []
     catalog_debug: list[dict[str, object]] = []
     catalog = load_report_catalog(today, backfill_days)
@@ -361,7 +415,12 @@ def collect_missing(
                 "newest": listed[-1]["date"].isoformat() if listed else None,
             }
         else:
-            listed, debug = list_reports_catalog(client, hall, today, backfill_days)
+            try:
+                listed, debug = list_reports_catalog(client, hall, today, backfill_days)
+            except (RuntimeError, TimeoutError) as exc:
+                print(f"incomplete catalog: {hall['name']} / {exc}")
+                catalog_debug.append({"hall": hall["name"], "error": str(exc)})
+                continue
             catalog[hall["name"]] = listed
             catalog_changed = True
         missing_count = 0
@@ -372,7 +431,7 @@ def collect_missing(
         debug["missing_reports"] = missing_count
         catalog_debug.append(debug)
 
-    if catalog_changed:
+    if catalog_changed and len(catalog) >= 2 and all(len(items) >= 100 for items in catalog.values()):
         write_report_catalog(catalog, today, backfill_days)
 
     CATALOG_DEBUG_JSON.parent.mkdir(exist_ok=True)
@@ -392,14 +451,14 @@ def collect_missing(
             continue
         try:
             result = collect_summary_report(client, hall, latest)
-        except RuntimeError as exc:
+            add_collected_result(rows, result)
+        except (RuntimeError, TimeoutError) as exc:
             empty_attempts_by_hall[hall_name] = empty_attempts_by_hall.get(hall_name, 0) + 1
             print(
-                f"skip unavailable Juggler report: {hall_name} "
+                f"incomplete catalog: 未取得 {hall_name} "
                 f"{latest['date']} {latest['url']} / {exc}"
             )
             continue
-        add_collected_result(rows, result)
         added += 1
     return added
 
@@ -407,15 +466,26 @@ def collect_missing(
 def write_history(rows: dict[tuple[str, str, str, str], dict[str, object]]) -> None:
     HISTORY_CSV.parent.mkdir(exist_ok=True)
     ordered = sorted(rows.values(), key=lambda r: (str(r["hall"]), str(r["date"]), str(r["machine"]), int(r["unit"])))
-    with HISTORY_CSV.open("w", encoding="utf-8-sig", newline="") as handle:
+    temporary = HISTORY_CSV.with_suffix(".csv.tmp")
+    with temporary.open("w", encoding="utf-8-sig", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=HISTORY_FIELDS)
         writer.writeheader()
         writer.writerows(ordered)
+    temporary.replace(HISTORY_CSV)
+
+
+def incomplete_hall_dates(rows: dict[tuple[str, str, str, str], dict[str, object]]) -> set[tuple[str, str]]:
+    return {(str(row["hall"]), str(row["date"])) for row in rows.values()
+            if report.parse_int(row.get("games")) is None or report.parse_int(row.get("diff")) is None}
 
 
 def typed_rows(rows: dict[tuple[str, str, str, str], dict[str, object]]) -> list[dict[str, object]]:
     out = []
+    incomplete = incomplete_hall_dates(rows)
     for raw in rows.values():
+        # Exclude the entire hall-date, not only its missing (often losing) rows.
+        if (str(raw["hall"]), str(raw["date"])) in incomplete:
+            continue
         row = dict(raw)
         row["day"] = date.fromisoformat(str(row["date"]))
         row["weekday"] = int(row["day"].weekday())
@@ -468,9 +538,9 @@ def build_feature_stats(rows: list[dict[str, object]]) -> dict[str, dict[object,
         "machine": aggregate(rows, lambda r: (r["hall"], r["machine"])),
         "machine_weekday": aggregate(rows, lambda r: (r["hall"], r["machine"], r["weekday"])),
         "machine_digit": aggregate(rows, lambda r: (r["hall"], r["machine"], r["day_digit"])),
-        "unit": aggregate(rows, lambda r: (r["hall"], r["unit"])),
-        "unit_weekday": aggregate(rows, lambda r: (r["hall"], r["unit"], r["weekday"])),
-        "unit_digit": aggregate(rows, lambda r: (r["hall"], r["unit"], r["day_digit"])),
+        "unit": aggregate(rows, lambda r: (r["hall"], r["machine"], r["unit"])),
+        "unit_weekday": aggregate(rows, lambda r: (r["hall"], r["machine"], r["unit"], r["weekday"])),
+        "unit_digit": aggregate(rows, lambda r: (r["hall"], r["machine"], r["unit"], r["day_digit"])),
         "tail_digit": aggregate(rows, lambda r: (r["hall"], r["unit_digit"], r["day_digit"])),
     }
 
@@ -524,7 +594,7 @@ def snapshot_rows(
 
 
 def add_context_features(
-    row: dict[str, object], snapshots: list[list[dict[str, object]]]
+    row: dict[str, object], snapshots: list[list[dict[str, object]]], day_cache: dict | None = None,
 ) -> None:
     if not snapshots:
         return
@@ -532,26 +602,41 @@ def add_context_features(
     machine = str(row["machine"])
     unit = int(row["unit"])
     numeric = row["_auto_numeric"]
-    prior_hall = snapshot_rows(snapshots)
-    prior_machine = snapshot_rows(snapshots, machine)
-
-    hall_avg = sum(int(prior["diff"]) for prior in prior_hall) / len(prior_hall)
+    if day_cache is None:
+        day_cache = {}
+    if hall not in day_cache:
+        prior_hall = snapshots[-1]
+        hall_avg = sum(int(prior["diff"]) for prior in prior_hall) / len(prior_hall)
+        hall_roll_avg = None
+        if len(snapshots) >= 3:
+            recent = snapshot_rows(snapshots, limit=3)
+            hall_roll_avg = sum(int(prior["diff"]) for prior in recent) / len(recent)
+        day_cache[hall] = hall_avg, hall_roll_avg
+    hall_avg, hall_roll_avg = day_cache[hall]
+    if (hall, machine) not in day_cache:
+        prior_machine = snapshot_rows(snapshots, machine)
+        prior_by_unit = {int(prior["unit"]): prior for prior in prior_machine}
+        machine_avg = None
+        machine_roll_avg = None
+        if prior_machine:
+            machine_avg = sum(int(prior["diff"]) for prior in prior_machine) / len(prior_machine)
+        if len(snapshots) >= 3:
+            recent = snapshot_rows(snapshots, machine, limit=3)
+            if recent:
+                machine_roll_avg = sum(int(prior["diff"]) for prior in recent) / len(recent)
+        day_cache[(hall, machine)] = prior_by_unit, machine_avg, machine_roll_avg
+    prior_by_unit, machine_avg, machine_roll_avg = day_cache[(hall, machine)]
     hall_state, hall_label = average_state(hall_avg)
     add_short_feature(row, f"hall_lag1_{hall_state}", f"前回店舗全体{hall_label}", "hall_context")
     numeric["hall_lag1_avg_diff"] = hall_avg
 
-    if prior_machine:
-        machine_avg = sum(int(prior["diff"]) for prior in prior_machine) / len(prior_machine)
+    if machine_avg is not None:
         machine_state, machine_label = average_state(machine_avg)
         add_short_feature(
             row, f"machine_lag1_{machine_state}", f"前回機種全体{machine_label}", "machine_context"
         )
         numeric["machine_lag1_avg_diff"] = machine_avg
 
-    prior_by_unit = {
-        int(prior["unit"]): prior
-        for prior in prior_machine
-    }
     neighbors = [prior_by_unit[number] for number in (unit - 1, unit + 1) if number in prior_by_unit]
     if neighbors:
         neighbor_avg = sum(int(prior["diff"]) for prior in neighbors) / len(neighbors)
@@ -568,18 +653,14 @@ def add_context_features(
         else:
             add_short_feature(row, "neighbor_neutral", "前回隣接台中間", "neighbor")
 
-    if len(snapshots) >= 3:
-        hall_recent = snapshot_rows(snapshots, limit=3)
-        hall_roll_avg = sum(int(prior["diff"]) for prior in hall_recent) / len(hall_recent)
+    if hall_roll_avg is not None:
         hall_roll_state, hall_roll_label = average_state(hall_roll_avg)
         add_short_feature(
             row, f"hall_roll3_{hall_roll_state}", f"店舗直近3回{hall_roll_label}", "hall_context"
         )
         numeric["hall_roll3_avg_diff"] = hall_roll_avg
 
-        machine_recent = snapshot_rows(snapshots, machine, limit=3)
-        if machine_recent:
-            machine_roll_avg = sum(int(prior["diff"]) for prior in machine_recent) / len(machine_recent)
+        if machine_roll_avg is not None:
             machine_roll_state, machine_roll_label = average_state(machine_roll_avg)
             add_short_feature(
                 row, f"machine_roll3_{machine_roll_state}",
@@ -588,7 +669,9 @@ def add_context_features(
             numeric["machine_roll3_avg_diff"] = machine_roll_avg
 
 
-def temporal_feature_rows(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+def temporal_feature_rows(
+    rows: list[dict[str, object]], *, only_day: date | None = None,
+) -> list[dict[str, object]]:
     """Attach prior-only features to each row without looking at its outcome."""
     histories: dict[tuple[str, str], list[dict[str, object]]] = defaultdict(list)
     rows_by_day: dict[date, list[dict[str, object]]] = defaultdict(list)
@@ -598,11 +681,18 @@ def temporal_feature_rows(rows: list[dict[str, object]]) -> list[dict[str, objec
 
     enriched: list[dict[str, object]] = []
     for day in sorted(rows_by_day):
+        if only_day is not None and day > only_day:
+            break
         current: list[dict[str, object]] = []
-        for original in rows_by_day[day]:
+        day_cache = {}
+        # Prediction needs the complete prior history but only one day of features.
+        day_inputs = rows_by_day[day] if only_day is None or day == only_day else ()
+        for original in day_inputs:
             row = dict(original)
             row["_short_features"] = []
             history = histories[(str(row["hall"]), str(row["unit"]))]
+            if history and history[-1]["machine"] != row["machine"]:
+                history = []
             lag_diffs: dict[int, int] = {}
             rolling_sums: dict[int, int] = {}
             auto_numeric: dict[str, float] = {}
@@ -656,11 +746,11 @@ def temporal_feature_rows(rows: list[dict[str, object]]) -> list[dict[str, objec
             )
             if history:
                 auto_numeric["hit_gap"] = float(hit_distance or len(history) + 1)
-                if hit_distance is None or hit_distance >= 10:
+                if (hit_distance is None and len(history) >= 10) or (hit_distance is not None and hit_distance >= 10):
                     add_short_feature(row, "hit_gap_10", "当たり間隔10日以上", "drought")
-                elif hit_distance >= 5:
+                elif hit_distance is not None and hit_distance >= 5:
                     add_short_feature(row, "hit_gap_5", "当たり間隔5～9日", "drought")
-                elif hit_distance >= 3:
+                elif hit_distance is not None and hit_distance >= 3:
                     add_short_feature(row, "hit_gap_3", "当たり間隔3～4日", "drought")
 
             for window in SHORT_WINDOWS:
@@ -690,7 +780,7 @@ def temporal_feature_rows(rows: list[dict[str, object]]) -> list[dict[str, objec
             row["_lag_diffs"] = lag_diffs
             row["_rolling_sums"] = rolling_sums
             row["_auto_numeric"] = auto_numeric
-            add_context_features(row, hall_snapshots[str(row["hall"])])
+            add_context_features(row, hall_snapshots[str(row["hall"])], day_cache)
             current.append(row)
 
         machine_groups: dict[tuple[str, str], list[dict[str, object]]] = defaultdict(list)
@@ -701,36 +791,36 @@ def temporal_feature_rows(rows: list[dict[str, object]]) -> list[dict[str, objec
                 continue
             for lag, lag_label in LAG_LABELS.items():
                 ranked = [row for row in group_rows if lag in row["_lag_diffs"]]
-                values = [int(row["_lag_diffs"][lag]) for row in ranked]
-                if len(ranked) < 2 or min(values) == max(values):
+                ordered_values = sorted(int(row["_lag_diffs"][lag]) for row in ranked)
+                if len(ranked) < 2 or ordered_values[0] == ordered_values[-1]:
                     continue
                 for row in ranked:
                     value = int(row["_lag_diffs"][lag])
-                    ordered_values = sorted(values)
                     row["_auto_numeric"][f"lag{lag}_rank_pct"] = rank_percentile(ordered_values, value)
-                    if value == min(values):
+                    if value == ordered_values[0]:
                         add_short_feature(row, f"lag{lag}_worst", f"{lag_label}ワースト", "lag_rank")
-                    if value == max(values):
+                    if value == ordered_values[-1]:
                         add_short_feature(row, f"lag{lag}_best", f"{lag_label}ベスト", "lag_rank")
             for window in SHORT_WINDOWS:
                 ranked = [row for row in group_rows if window in row["_rolling_sums"]]
-                values = [int(row["_rolling_sums"][window]) for row in ranked]
-                if len(ranked) < 2 or min(values) == max(values):
+                ordered_values = sorted(int(row["_rolling_sums"][window]) for row in ranked)
+                if len(ranked) < 2 or ordered_values[0] == ordered_values[-1]:
                     continue
                 for row in ranked:
                     value = int(row["_rolling_sums"][window])
-                    ordered_values = sorted(values)
                     row["_auto_numeric"][f"roll{window}_rank_pct"] = rank_percentile(ordered_values, value)
-                    if value == min(values):
+                    if value == ordered_values[0]:
                         add_short_feature(row, f"roll{window}_worst", f"{window}日差枚ワースト", "rolling_rank")
-                    if value == max(values):
+                    if value == ordered_values[-1]:
                         add_short_feature(row, f"roll{window}_best", f"{window}日差枚ベスト", "rolling_rank")
 
         enriched.extend(current)
-        for original in rows_by_day[day]:
-            histories[(str(original["hall"]), str(original["unit"]))].append(original)
         current_by_hall: dict[str, list[dict[str, object]]] = defaultdict(list)
         for original in rows_by_day[day]:
+            history = histories[(str(original["hall"]), str(original["unit"]))]
+            if history and history[-1]["machine"] != original["machine"]:
+                history.clear()
+            history.append(original)
             current_by_hall[str(original["hall"])].append(original)
         for hall, day_rows in current_by_hall.items():
             hall_snapshots[hall].append(day_rows)
@@ -745,36 +835,47 @@ def rank_percentile(ordered_values: list[int], value: int) -> float:
     return ((first + last) / 2) / (len(ordered_values) - 1)
 
 
+_HISTORY_PARTNERS: dict[str, set[str]] = defaultdict(set)
+for _pair in AUTO_HISTORY_GROUP_PAIRS:
+    _left, _right = _pair
+    _HISTORY_PARTNERS[_left].add(_right)
+    _HISTORY_PARTNERS[_right].add(_left)
+
+
+@lru_cache(maxsize=16384)
+def _pair_label(left_id: str, left_label: str, right_id: str, right_label: str) -> tuple[str, str]:
+    if right_id < left_id:
+        left_id, left_label, right_id, right_label = right_id, right_label, left_id, left_label
+    return f"{left_id}__{right_id}", f"{left_label} × {right_label}"
+
+
 def automatic_features(row: dict[str, object]) -> list[tuple[str, str]]:
     """Create data-driven two-condition rules from context and prior-only history."""
-    atoms = [
+    context = [
         (f"weekday_{int(row['weekday'])}", f"{WEEKDAYS[int(row['weekday'])]}曜", "weekday"),
         (f"date_digit_{int(row['day_digit'])}", f"{int(row['day_digit'])}の日", "date_digit"),
         (f"unit_tail_{int(row['unit_digit'])}", f"末尾{int(row['unit_digit'])}", "unit_tail"),
-        *row.get("_short_features", []),
     ]
-    output: list[tuple[str, str]] = []
-    seen: set[str] = set()
-    for index, (left_id, left_label, left_group) in enumerate(atoms):
-        for right_id, right_label, right_group in atoms[index + 1:]:
-            groups = frozenset((str(left_group), str(right_group)))
-            allowed = (
-                (left_group in AUTO_CONTEXT_GROUPS) != (right_group in AUTO_CONTEXT_GROUPS)
-                or groups in AUTO_HISTORY_GROUP_PAIRS
-            )
-            if not allowed:
-                continue
-            ordered = sorted(((str(left_id), str(left_label)), (str(right_id), str(right_label))))
-            feature_id = "__".join(item[0] for item in ordered)
-            if feature_id in seen:
-                continue
-            seen.add(feature_id)
-            output.append((feature_id, " × ".join(item[1] for item in ordered)))
+    history = list(dict.fromkeys(row.get("_short_features", [])))
+    output = [
+        _pair_label(left_id, left_label, right_id, right_label)
+        for left_id, left_label, _ in context
+        for right_id, right_label, _ in history
+    ]
+    for index, (left_id, left_label, left_group) in enumerate(history):
+        partners = _HISTORY_PARTNERS.get(left_group)
+        if partners:
+            for right_id, right_label, right_group in history[index + 1:]:
+                if right_group in partners:
+                    output.append(_pair_label(left_id, left_label, right_id, right_label))
     return output
 
 
 def quantile(values: list[float], fraction: float) -> float:
-    ordered = sorted(values)
+    return _ordered_quantile(sorted(values), fraction)
+
+
+def _ordered_quantile(ordered: list[float], fraction: float) -> float:
     if not ordered:
         return 0.0
     position = (len(ordered) - 1) * fraction
@@ -842,10 +943,11 @@ def build_auto_single_definitions(
 
     definitions: dict[str, list[dict[str, object]]] = defaultdict(list)
     for (hall, metric), values in values_by_metric.items():
+        values.sort()
         seen: set[tuple[str, float]] = set()
         for fraction in AUTO_SINGLE_QUANTILES:
             operator = "le" if fraction < 0.5 else "ge"
-            threshold = quantile(values, fraction)
+            threshold = _ordered_quantile(values, fraction)
             precision = 3 if metric.endswith("rank_pct") else 1
             threshold = round(threshold, precision)
             key = (operator, threshold)
@@ -884,6 +986,33 @@ def automatic_single_features(
     return output
 
 
+def _recent_start(last_day: date) -> date:
+    # Inclusive window ending on the latest available date for this hall.
+    return last_day - timedelta(days=AUTO_RECENT_DAYS - 1)
+
+
+def _hall_learning(rows: list[dict[str, object]], learned_by_hall: dict | None):
+    # A memo shared by scoring and reporting in one run. Different time ranges
+    # (for example when replaying a historical prediction) must not share stats.
+    if learned_by_hall is None:
+        return build_learned_feature_stats(rows)
+    hall = str(rows[0]["hall"])
+    key = (hall, len(rows), min(r["day"] for r in rows), max(r["day"] for r in rows))
+    if key not in learned_by_hall:
+        learned_by_hall[key] = build_learned_feature_stats(rows)
+    return learned_by_hall[key]
+
+
+def _merge_stats(total: Stats, part: Stats) -> None:
+    total.count += part.count
+    total.hits += part.hits
+    total.diff_sum += part.diff_sum
+    total.games_sum += part.games_sum
+    total.bb_sum += part.bb_sum
+    total.rb_sum += part.rb_sum
+    total.bonus_games_sum += part.bonus_games_sum
+
+
 def build_learned_feature_stats(
     rows: list[dict[str, object]],
 ) -> tuple[
@@ -907,7 +1036,10 @@ def build_learned_feature_stats(
         "machine": defaultdict(Stats),
     }
     enriched = temporal_feature_rows(rows)
-    recent_cutoff = max((row["day"] for row in enriched), default=date.min) - timedelta(days=AUTO_RECENT_DAYS)
+    recent_cutoffs = {
+        hall: _recent_start(latest[0]["day"])
+        for hall, latest in latest_inventory(rows).items()
+    }
     auto_recent_stats: dict[str, dict[object, Stats]] = {
         "hall": defaultdict(Stats),
         "machine": defaultdict(Stats),
@@ -918,23 +1050,30 @@ def build_learned_feature_stats(
     }
     single_definitions = build_auto_single_definitions(enriched)
     for row in enriched:
+        hall, machine = row["hall"], row["machine"]
+        recent = row["day"] >= recent_cutoffs[hall]
+        # Normalize bonus fields and games once per observation, never once
+        # per matching feature (typically hundreds of matches per observation).
+        observation = Stats()
+        observation.add(row)
         for feature_id, label, _ in row["_short_features"]:
             short_labels[feature_id] = label
-            short_stats["hall"][(row["hall"], feature_id)].add(row)
-            short_stats["machine"][(row["hall"], row["machine"], feature_id)].add(row)
+            _merge_stats(short_stats["machine"][(hall, machine, feature_id)], observation)
         for feature_id, label in automatic_features(row):
             auto_labels[feature_id] = label
-            auto_stats["hall"][(row["hall"], feature_id)].add(row)
-            auto_stats["machine"][(row["hall"], row["machine"], feature_id)].add(row)
-            if row["day"] >= recent_cutoff:
-                auto_recent_stats["hall"][(row["hall"], feature_id)].add(row)
-                auto_recent_stats["machine"][(row["hall"], row["machine"], feature_id)].add(row)
+            machine_key = (hall, machine, feature_id)
+            _merge_stats(auto_stats["machine"][machine_key], observation)
+            if recent:
+                _merge_stats(auto_recent_stats["machine"][machine_key], observation)
         for feature_id, _ in automatic_single_features(row, single_definitions):
-            single_stats["hall"][(row["hall"], feature_id)].add(row)
-            single_stats["machine"][(row["hall"], row["machine"], feature_id)].add(row)
-            if row["day"] >= recent_cutoff:
-                single_recent_stats["hall"][(row["hall"], feature_id)].add(row)
-                single_recent_stats["machine"][(row["hall"], row["machine"], feature_id)].add(row)
+            machine_key = (hall, machine, feature_id)
+            _merge_stats(single_stats["machine"][machine_key], observation)
+            if recent:
+                _merge_stats(single_recent_stats["machine"][machine_key], observation)
+    # Each observation belongs to exactly one machine in a hall.
+    for table in (short_stats, auto_stats, single_stats, auto_recent_stats, single_recent_stats):
+        for (hall, machine, feature_id), totals in table["machine"].items():
+            _merge_stats(table["hall"][(hall, feature_id)], totals)
     return (
         short_stats, short_labels, auto_stats, auto_labels, single_stats, single_definitions,
         auto_recent_stats, single_recent_stats,
@@ -1001,7 +1140,7 @@ def target_short_features(
             "_target_short_feature": True,
         })
         placeholders.append(row)
-    enriched = temporal_feature_rows(training + placeholders)
+    enriched = temporal_feature_rows([r for r in training if r["day"] < target] + placeholders, only_day=target)
     return {
         (str(row["hall"]), str(row["unit"])): row
         for row in enriched
@@ -1071,16 +1210,9 @@ def prediction_feedback(
 def feedback_for_hall(
     predictions: list[dict[str, object]], hall: str
 ) -> dict[str, float]:
-    global_feedback, _ = prediction_feedback(predictions)
     hall_rows = [row for row in predictions if str(row.get("hall", "")) == hall]
     hall_feedback, _ = prediction_feedback(hall_rows)
-    blended = dict(global_feedback)
-    for key, multiplier in hall_feedback.items():
-        if key in global_feedback:
-            blended[key] = round(global_feedback[key] * 0.35 + multiplier * 0.65, 3)
-        else:
-            blended[key] = multiplier
-    return blended
+    return hall_feedback
 
 
 def apply_feedback(points: float, reason: str, label: str, multipliers: dict[str, float]) -> tuple[float, str]:
@@ -1102,10 +1234,10 @@ def latest_inventory(rows: list[dict[str, object]]) -> dict[str, list[dict[str, 
     }
 
 
-def previous_by_unit(rows: list[dict[str, object]]) -> dict[tuple[str, str], dict[str, object]]:
-    previous: dict[tuple[str, str], dict[str, object]] = {}
+def previous_by_unit(rows: list[dict[str, object]]) -> dict[tuple[str, str, str], dict[str, object]]:
+    previous: dict[tuple[str, str, str], dict[str, object]] = {}
     for row in rows:
-        previous[(str(row["hall"]), str(row["unit"]))] = row
+        previous[(str(row["hall"]), str(row["machine"]), str(row["unit"]))] = row
     return previous
 
 
@@ -1150,19 +1282,31 @@ def rule_points(hall: str, target: date, previous: dict[str, object] | None) -> 
     return points, reasons
 
 
-def make_picks(
+def make_legacy_picks(
     rows: list[dict[str, object]],
     target: date,
     predictions: list[dict[str, object]] | None = None,
+    learned_by_hall: dict | None = None,
 ) -> list[dict[str, object]]:
     training = [r for r in rows if r["day"] < target]
+    if not training:
+        return []
+    halls = sorted({r["hall"] for r in training})
+    if len(halls) > 1:
+        return [
+            pick for hall in halls
+            for pick in make_legacy_picks(
+                [r for r in training if r["hall"] == hall], target, predictions, learned_by_hall
+            )
+        ]
     features = build_feature_stats(training)
     (
         short_stats, _, auto_stats, _, single_stats, single_definitions,
         auto_recent_stats, single_recent_stats,
-    ) = build_learned_feature_stats(training)
-    recent_training = [row for row in training if row["day"] >= target - timedelta(days=AUTO_RECENT_DAYS)]
-    recent_features = build_feature_stats(recent_training)
+    ) = _hall_learning(training, learned_by_hall)
+    recent_start = _recent_start(max(r["day"] for r in training))
+    recent_training = [row for row in training if row["day"] >= recent_start]
+    recent_by_hall = aggregate(recent_training, lambda r: r["hall"])
     inventories = latest_inventory(training)
     all_candidates = [candidate for candidates in inventories.values() for candidate in candidates]
     current_short = target_short_features(training, all_candidates, target)
@@ -1172,8 +1316,10 @@ def make_picks(
         base = features["hall"].get(hall)
         if not base:
             continue
-        recent_base = recent_features["hall"].get(hall, base)
-        feedback = feedback_for_hall(predictions or [], hall)
+        recent_base = recent_by_hall.get(hall, base)
+        feedback = feedback_for_hall([
+            p for p in (predictions or []) if str(p.get("prediction_date", "")) < target.isoformat()
+        ], hall)
         tails = terminal_targets(features, hall, target)
         by_machine: dict[str, list[dict[str, object]]] = defaultdict(list)
         for candidate in candidates:
@@ -1185,9 +1331,9 @@ def make_picks(
                 ("machine", (hall, machine), "機種の通算", 0.7),
                 ("machine_weekday", (hall, machine, target.weekday()), f"{WEEKDAYS[target.weekday()]}曜×機種", 1.0),
                 ("machine_digit", (hall, machine, target.day % 10), f"{target.day % 10}の日×機種", 1.0),
-                ("unit", (hall, unit), "台番の通算", 0.7),
-                ("unit_weekday", (hall, unit, target.weekday()), f"{WEEKDAYS[target.weekday()]}曜×台番", 0.9),
-                ("unit_digit", (hall, unit, target.day % 10), f"{target.day % 10}の日×台番", 0.9),
+                ("unit", (hall, machine, unit), "台番の通算", 0.7),
+                ("unit_weekday", (hall, machine, unit, target.weekday()), f"{WEEKDAYS[target.weekday()]}曜×台番", 0.9),
+                ("unit_digit", (hall, machine, unit, target.day % 10), f"{target.day % 10}の日×台番", 0.9),
             ]
             for feature_name, key, label, strength in specs:
                 item = contribution(features[feature_name].get(key), base, label, strength)
@@ -1267,7 +1413,7 @@ def make_picks(
             score += discovered_total * discovered_scale
             reasons.extend((points * discovered_scale, reason) for points, reason in discovered)
 
-            prev = previous.get((hall, unit))
+            prev = previous.get((hall, machine, unit))
             rule_score, rule_reasons = rule_points(hall, target, prev)
             if rule_reasons:
                 rule_multiplier = sum(feedback.get(feedback_key(text), 1.0) for text in rule_reasons) / len(rule_reasons)
@@ -1294,12 +1440,40 @@ def make_picks(
     return sorted(picks, key=lambda p: (str(p["hall"]), str(p["machine"]), int(p["rank"])))
 
 
+def make_picks(rows, target, predictions=None):
+    return validated_picks(rows, target, predictions or [])[0]
+
+
+def validated_picks(rows, target, predictions, learned_by_hall=None, control_picks=None):
+    proposed, validation = hall_learning.make_picks(rows, target, predictions)
+    retained = {hall for hall, metrics in validation["halls"].items() if not metrics["adopted"]}
+    if retained or control_picks is not None:
+        # Separate calls also keep discovery thresholds and recent windows local
+        # to each hall when their latest available dates differ.
+        existing = []
+        for hall in sorted(validation["halls"] if control_picks is not None else retained):
+            existing.extend(make_legacy_picks([r for r in rows if r["hall"] == hall], target,
+                                             [p for p in predictions if p["hall"] == hall], learned_by_hall))
+        if control_picks is not None:
+            control_picks.extend(existing)
+        proposed = [p for p in proposed if p["hall"] not in retained] + [p for p in existing if p["hall"] in retained]
+    proposed.sort(key=lambda p: (str(p["hall"]), str(p["machine"]), int(p["rank"])))
+    return proposed, validation
+
+
 def load_predictions() -> list[dict[str, str]]:
     return read_csv(PREDICTIONS_CSV)
 
 
+def control_history(published, controls):
+    """Use independent legacy predictions when the live model has changed."""
+    dates = {(p["hall"], p["prediction_date"]) for p in controls}
+    return [p for p in published if (p["hall"], p["prediction_date"]) not in dates] + controls
+
+
 def evaluate_predictions(
-    predictions: list[dict[str, object]], rows: list[dict[str, object]]
+    predictions: list[dict[str, object]], rows: list[dict[str, object]],
+    invalid_dates: set[tuple[str, str]] | None = None,
 ) -> list[dict[str, object]]:
     actual = {(str(r["hall"]), str(r["date"]), str(r["machine"]), str(r["unit"])): r for r in rows}
     stamp = datetime.now(JST).strftime("%Y-%m-%d %H:%M:%S%z")
@@ -1309,33 +1483,64 @@ def evaluate_predictions(
         key = (old["hall"], old["prediction_date"], old["machine"], old["unit"])
         result = actual.get(key)
         if result:
-            row.update({
+            measured = {
                 "result_games": result["games"], "result_diff": result["diff"],
-                "result_bb": result["bb"], "result_rb": result["rb"],
-                "result_hit": result["hit"], "evaluated_at": stamp,
-            })
+                "result_bb": "" if result["bb"] is None else result["bb"],
+                "result_rb": "" if result["rb"] is None else result["rb"],
+                "result_hit": result["hit"],
+            }
+            if any(str(row.get(field, "")) != str(value) for field, value in measured.items()):
+                row.update(measured, evaluated_at=stamp)
+        elif (str(old["hall"]), str(old["prediction_date"])) in (invalid_dates or set()):
+            for field in ("result_games", "result_diff", "result_bb", "result_rb", "result_hit", "evaluated_at"):
+                row[field] = ""
         updated.append(row)
     return updated
 
 
-def update_predictions(predictions: list[dict[str, object]], picks: list[dict[str, object]], rows: list[dict[str, object]], target: date) -> list[dict[str, object]]:
-    predictions = evaluate_predictions(predictions, rows)
-    updated: list[dict[str, object]] = []
-    stamp = datetime.now(JST).strftime("%Y-%m-%d %H:%M:%S%z")
+def publishable_picks(predictions, picks, target, now=None):
+    """Only advance the source before the 10:00 JST daily cutoff."""
+    now = now or datetime.now(JST)
+    locked = target < now.date() or (target == now.date() and now.hour >= 10)
+    published, proposed = defaultdict(list), defaultdict(list)
     for row in predictions:
-        if row["prediction_date"] != target.isoformat():
-            updated.append(row)
-    for pick in picks:
-        updated.append({
-            **pick, "created_at": stamp, "result_games": "", "result_diff": "",
-            "result_bb": "", "result_rb": "", "result_hit": "", "evaluated_at": "",
-        })
-    PREDICTIONS_CSV.parent.mkdir(exist_ok=True)
+        if row["prediction_date"] == target.isoformat():
+            published[row["hall"]].append(row)
+    for row in picks:
+        proposed[row["hall"]].append(row)
+    result = []
+    for hall, current in sorted(proposed.items()):
+        original = published.get(hall)
+        if original and (locked or original[0]["source_date"] >= current[0]["source_date"]):
+            result.extend(original)
+        else:
+            result.extend(current)
+    return result
+
+
+def update_predictions(predictions: list[dict[str, object]], picks: list[dict[str, object]],
+                       rows: list[dict[str, object]], target: date, path: Path | None = None) -> list[dict[str, object]]:
+    path = path or PREDICTIONS_CSV
+    updated = evaluate_predictions(predictions, rows)
+    stamp = datetime.now(JST).strftime("%Y-%m-%d %H:%M:%S%z")
+    # A historical replay must never replace real predictions with hindsight.
+    if target >= datetime.now(JST).date() and not any(r["day"] >= target for r in rows):
+        current = publishable_picks(updated, picks, target)
+        halls = {p["hall"] for p in current}
+        updated = [p for p in updated if p["prediction_date"] != target.isoformat() or p["hall"] not in halls]
+        for pick in current:
+            updated.append(pick if pick.get("created_at") else {
+                **pick, "created_at": stamp, "result_games": "", "result_diff": "",
+                "result_bb": "", "result_rb": "", "result_hit": "", "evaluated_at": "",
+            })
+    path.parent.mkdir(exist_ok=True)
     updated.sort(key=lambda r: (str(r["prediction_date"]), str(r["hall"]), str(r["machine"]), int(r["rank"])))
-    with PREDICTIONS_CSV.open("w", encoding="utf-8-sig", newline="") as handle:
+    temporary = path.with_suffix(".csv.tmp")
+    with temporary.open("w", encoding="utf-8-sig", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=PREDICTION_FIELDS)
         writer.writeheader()
         writer.writerows(updated)
+    temporary.replace(path)
     return updated
 
 
@@ -1348,12 +1553,8 @@ def prediction_summary(predictions: list[dict[str, object]]) -> tuple[int, int, 
     return len(evaluated), hits, hits / len(evaluated), sum(diffs) / len(diffs)
 
 
-def render_analysis(rows: list[dict[str, object]], added: int) -> str:
+def render_analysis(rows: list[dict[str, object]], added: int, learned_by_hall: dict | None = None) -> str:
     weekdays, digits = condition_tables(rows)
-    (
-        short_stats, short_labels, auto_stats, auto_labels, single_stats, single_definitions,
-        _, _,
-    ) = build_learned_feature_stats(rows)
     dates = [r["day"] for r in rows]
     halls = sorted(set(str(r["hall"]) for r in rows))
     learned_hall_dates = {(str(r["hall"]), str(r["date"])) for r in rows}
@@ -1366,7 +1567,12 @@ def render_analysis(rows: list[dict[str, object]], added: int) -> str:
         "0Gは差枚0・出率100%。低稼働も削除せずDBに保存します。設定を断定する指標ではありません。", "",
     ]
     for hall in halls:
-        hall_dates = sorted(set(r["date"] for r in rows if r["hall"] == hall))
+        hall_rows = [r for r in rows if r["hall"] == hall]
+        (
+            short_stats, short_labels, auto_stats, auto_labels, single_stats, single_definitions,
+            auto_recent_stats, single_recent_stats,
+        ) = _hall_learning(hall_rows, learned_by_hall)
+        hall_dates = sorted(set(r["date"] for r in hall_rows))
         first_day = date.fromisoformat(str(hall_dates[0]))
         last_day = date.fromisoformat(str(hall_dates[-1]))
         missing_days = (last_day - first_day).days + 1 - len(hall_dates)
@@ -1379,7 +1585,16 @@ def render_analysis(rows: list[dict[str, object]], added: int) -> str:
         lines.extend(["", "### 日付の一の位別", "", "| 一の位 | 台データ | 当たり率 | 平均差枚 | 合算 | REG | 信頼度 |", "|---|---:|---:|---:|---:|---:|---|"])
         for digit in range(10):
             lines.append(stats_row(str(digit), digits.get((hall, digit), Stats())))
-        base = aggregate([row for row in rows if row["hall"] == hall], lambda row: row["hall"]).get(hall, Stats())
+        base = aggregate(hall_rows, lambda row: row["hall"])[hall]
+        recent_start = _recent_start(last_day)
+        recent_base = aggregate(
+            [row for row in hall_rows if row["day"] >= recent_start], lambda row: row["hall"]
+        )[hall]
+        discovery_rule = (
+            f"全期間で{AUTO_MIN_COUNT}件以上あり、店舗平均を当たり率で1.5ポイント以上または平均差枚で100枚以上上回る条件を採点します。"
+            f"最終掲載日までの{AUTO_RECENT_DAYS}日間（{recent_start}～{last_day}）に{AUTO_RECENT_MIN_COUNT}件以上ある場合、"
+            "当たり率と平均差枚の両方が同期間の店舗平均を下回る条件を除外します。表は全期間の集計です。"
+        )
         hall_short = [
             (feature_id, stats)
             for (feature_hall, feature_id), stats in short_stats["hall"].items()
@@ -1394,7 +1609,7 @@ def render_analysis(rows: list[dict[str, object]], added: int) -> str:
         )
         lines.extend([
             "", "### 短期履歴傾向", "",
-            "前日・前々日・3日前、連続傾向、直近3/5/7/10/14掲載日の累計差枚・当たり回数・機種内順位を学習。",
+            "前日・前々日・3日前は前回から3回前までの掲載日です。機種の入れ替え時に短期履歴をリセットし、直近3/5/7/10/14掲載日の累計差枚・当たり回数・機種内順位を集計します。",
             "| 条件 | 台データ | 当たり率 | 平均差枚 | 合算 | REG | 信頼度 |",
             "|---|---:|---:|---:|---:|---:|---|",
         ])
@@ -1408,8 +1623,10 @@ def render_analysis(rows: list[dict[str, object]], added: int) -> str:
             (feature_id, stats)
             for (feature_hall, feature_id), stats in single_stats["hall"].items()
             if feature_hall == hall
-            and stats.count >= AUTO_MIN_COUNT
-            and (stats.hit_rate - base.hit_rate >= 0.015 or stats.avg_diff - base.avg_diff >= 100)
+            and discovered_contribution(
+                stats, base, single_labels[feature_id], {}, prefix="自動単独",
+                recent_stats=single_recent_stats["hall"].get((hall, feature_id)), recent_base=recent_base,
+            ) is not None
         ]
         hall_single.sort(
             key=lambda item: (
@@ -1420,7 +1637,7 @@ def render_analysis(rows: list[dict[str, object]], added: int) -> str:
         )
         lines.extend([
             "", "### 自動発見した単独傾向", "",
-            f"直近差枚・G数・ボーナス確率・当たり間隔・機種内順位・店舗/機種/隣接台の流れを毎日分析。{AUTO_MIN_COUNT}件以上で店舗平均を上回り、直近{AUTO_RECENT_DAYS}日でも逆行しない条件だけを候補にします。",
+            "直近差枚・G数・ボーナス確率・当たり間隔・機種内順位・店舗と機種、隣接台の傾向を分析します。" + discovery_rule,
             "| 単独条件 | 台データ | 当たり率 | 平均差枚 | 合算 | REG | 信頼度 |",
             "|---|---:|---:|---:|---:|---:|---|",
         ])
@@ -1430,8 +1647,10 @@ def render_analysis(rows: list[dict[str, object]], added: int) -> str:
             (feature_id, stats)
             for (feature_hall, feature_id), stats in auto_stats["hall"].items()
             if feature_hall == hall
-            and stats.count >= AUTO_MIN_COUNT
-            and (stats.hit_rate - base.hit_rate >= 0.015 or stats.avg_diff - base.avg_diff >= 100)
+            and discovered_contribution(
+                stats, base, auto_labels[feature_id], {},
+                recent_stats=auto_recent_stats["hall"].get((hall, feature_id)), recent_base=recent_base,
+            ) is not None
         ]
         hall_auto.sort(
             key=lambda item: (
@@ -1442,7 +1661,7 @@ def render_analysis(rows: list[dict[str, object]], added: int) -> str:
         )
         lines.extend([
             "", "### 自動発見した複合傾向", "",
-            f"曜日・日付・末尾、店舗全体、機種全体、隣接台、短期履歴を自動照合。{AUTO_MIN_COUNT}件以上で店舗平均を上回り、直近{AUTO_RECENT_DAYS}日でも逆行しない条件だけを候補にします。",
+            "曜日・日付・末尾、店舗全体、機種全体、隣接台、短期履歴の組み合わせを照合し、単独傾向と同じ基準で絞り込みます。",
             "| 複合条件 | 台データ | 当たり率 | 平均差枚 | 合算 | REG | 信頼度 |",
             "|---|---:|---:|---:|---:|---:|---|",
         ])
@@ -1451,30 +1670,29 @@ def render_analysis(rows: list[dict[str, object]], added: int) -> str:
     return "\n".join(lines)
 
 
-def render_picks(picks: list[dict[str, object]], predictions: list[dict[str, object]], target: date) -> str:
+def render_picks(picks: list[dict[str, object]], predictions: list[dict[str, object]], target: date,
+                 validation: dict | None = None) -> str:
     evaluated, hit_count, hit_rate, avg_diff = prediction_summary(predictions)
-    _, feedback_details = prediction_feedback(predictions)
-    strengthened = [item for item in feedback_details if float(item["multiplier"]) >= 1.03][:5]
-    weakened = [item for item in feedback_details if float(item["multiplier"]) <= 0.97][:5]
     lines = [
         f"# {target.isoformat()} ジャグラー狙い台", "",
         f"生成日時: {datetime.now(JST).strftime('%Y-%m-%d %H:%M:%S JST')}", "",
         "前日までに取得できた実績だけで採点。機種ごとに1～2台を選出しています。",
-        f"単独条件と複合条件を毎日自動探索し、過去{AUTO_MIN_COUNT}件以上で有効なものだけ根拠に追加します。",
+        "店舗別に曜日・日付末尾・台番・前回差枚・直近7掲載日・隣接台などの傾向を学習。店舗間で重みや答え合わせを混ぜません。",
         "点数は順位付け用で、設定投入を保証する確率ではありません。", "",
         "## 答え合わせ成績", "",
         f"- 評価済み予想: {evaluated}",
         f"- 的中: {hit_count} ({hit_rate * 100:.1f}%)" if evaluated else "- 的中: まだ評価データなし",
         f"- 平均差枚: {avg_diff:+.0f}" if evaluated else "- 平均差枚: -", "",
-        "## 答え合わせ自動補正", "",
-        "8件以上評価できた根拠だけを0.75～1.25倍で補正。件数が少ない条件は補正しません。",
-        "- 強化: " + (" / ".join(
-            f"{item['key']}×{float(item['multiplier']):.2f} ({int(item['count'])}件)" for item in strengthened
-        ) if strengthened else "まだなし"),
-        "- 抑制: " + (" / ".join(
-            f"{item['key']}×{float(item['multiplier']):.2f} ({int(item['count'])}件)" for item in weakened
-        ) if weakened else "まだなし"), "",
     ]
+    if validation:
+        if any(p.get("created_at") for p in picks):
+            lines.extend(["発表済みの本予想を維持しています。比較用の上位3台は別に記録します。", ""])
+        for hall, details in validation["halls"].items():
+            gap = (target - date.fromisoformat(details["latest_source_date"])).days
+            if gap > 1:
+                lines.append(f"- {hall}は最終掲載日が{gap}日前です。直近の台構成と異なる可能性があります。")
+        lines.append("")
+        lines.extend([hall_learning.render_validation(validation), ""])
     current_hall = current_machine = None
     for pick in picks:
         if pick["hall"] != current_hall:
@@ -1542,9 +1760,21 @@ body{{margin:0;background:#f4f6f8;color:#17212b;font-family:system-ui,-apple-sys
 </style></head><body>{nav}<main>{''.join(body)}</main></body></html>'''
 
 
-def write_reports(rows: list[dict[str, object]], picks: list[dict[str, object]], predictions: list[dict[str, object]], target: date, added: int) -> None:
-    analysis = render_analysis(rows, added)
-    pick_report = render_picks(picks, predictions, target)
+def write_reports(rows: list[dict[str, object]], picks: list[dict[str, object]], predictions: list[dict[str, object]], target: date, added: int,
+                  validation: dict | None = None, incomplete_count: int = 0, learned_by_hall: dict | None = None) -> None:
+    analysis = render_analysis(rows, added, learned_by_hall)
+    negatives = sum(r["diff"] < 0 for r in rows)
+    zeroes = sum(r["diff"] == 0 and r["games"] > 0 for r in rows)
+    no_play = sum(r["games"] == 0 for r in rows)
+    missing_bonus = sum(r["bb"] is None or r["rb"] is None for r in rows)
+    quality_note = (f"\n\n## 集計データの確認\n\n日次実績{len(rows):,}件のうち、マイナスは{negatives:,}件、"
+                    f"稼働があり実際に0枚だった台は{zeroes:,}件、0Gは{no_play:,}件です。\n"
+                    f"差枚・G数が未確認のため除外した店舗日は{incomplete_count}件です。該当日はプラス台も含めて除外します。\n"
+                    f"BBまたはRBが未取得の{missing_bonus:,}件は、欠けたボーナス回数を使う集計から外します。")
+    analysis += quality_note
+    if validation:
+        analysis += "\n\n" + hall_learning.render_validation(validation)
+    pick_report = render_picks(picks, predictions, target, validation) + quality_note
     for path in (ANALYSIS_MD, PICKS_MD, ANALYSIS_HTML, PICKS_HTML):
         path.parent.mkdir(exist_ok=True)
     ANALYSIS_MD.write_text(analysis, encoding="utf-8")
@@ -1571,12 +1801,39 @@ def main() -> None:
         delay = args.delay if args.delay is not None else float(config.get("delay_seconds", 5))
         added = collect_missing(rows_by_key, config, delay, args.backfill_days, args.max_new_reports)
     write_history(rows_by_key)
-    rows = typed_rows(rows_by_key)
+    all_rows = typed_rows(rows_by_key)
     target = date.fromisoformat(args.target_date) if args.target_date else datetime.now(JST).date()
-    evaluated_predictions = evaluate_predictions(load_predictions(), rows)
-    picks = make_picks(rows, target, evaluated_predictions)
-    predictions = update_predictions(evaluated_predictions, picks, rows, target)
-    write_reports(rows, picks, predictions, target, added)
+    rows = [row for row in all_rows if row["day"] < target]
+    incomplete = incomplete_hall_dates(rows_by_key)
+    evaluated_predictions = evaluate_predictions(load_predictions(), all_rows, incomplete)
+    trial = evaluate_predictions(read_csv(TRIAL_CSV), all_rows, incomplete)
+    if not rows:
+        raise RuntimeError("分析可能な完全データがありません。差枚/G数の再取得が必要です")
+    learned_by_hall, control_picks = {}, []
+    controls = evaluate_predictions(read_csv(CONTROL_CSV), all_rows, incomplete)
+    reference = control_history(evaluated_predictions, controls)
+    picks, validation = validated_picks(rows, target, reference, learned_by_hall, control_picks)
+    candidates = [p for details in validation["halls"].values() for p in details["top3"]]
+    if target >= datetime.now(JST).date() and len(rows) == len(all_rows):
+        picks = publishable_picks(evaluated_predictions, picks, target)
+        candidates = publishable_picks(trial, candidates, target)
+        # Before rollout a saved live forecast already is the legacy control.
+        control_picks = publishable_picks(reference, control_picks, target)
+    update_predictions(evaluated_predictions, picks, all_rows, target)
+    update_predictions(trial, candidates, all_rows, target, TRIAL_CSV)
+    update_predictions(controls, control_picks, all_rows, target, CONTROL_CSV)
+    for hall, details in validation["halls"].items():
+        details["top3"] = sorted(({k: p[k] for k in ("prediction_date", "hall", "machine", "unit",
+                                   "score", "rank", "reasons", "source_date")}
+                                  for p in candidates if p["hall"] == hall),
+                                 key=lambda p: (-float(p["score"]), int(p["unit"])))
+        for pick in details["top3"]:
+            pick["score"], pick["rank"] = float(pick["score"]), int(pick["rank"])
+        details["forward_top3"] = hall_learning.forward_comparison(hall, trial, reference, rows)
+    VALIDATION_JSON.write_text(json.dumps(validation, ensure_ascii=False, indent=2), encoding="utf-8")
+    previous = [p for p in evaluated_predictions if p["prediction_date"] < target.isoformat()]
+    write_reports(rows, picks, previous, target, added, validation,
+                  sum(day < target.isoformat() for _, day in incomplete), learned_by_hall)
 
 
 if __name__ == "__main__":

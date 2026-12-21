@@ -63,10 +63,10 @@ def render_table(lines: list[str]) -> str:
 def main() -> None:
     md_path = Path("reports/grape_estimates.md")
     if not md_path.exists():
-        raise SystemExit("reports/grape_estimates.md がありません。先に latest_grape_report.py を実行してください。")
+        raise SystemExit("reports/grape_estimates.md がありません。先に run_latest_grapes.py を実行してください。")
 
     body = markdown_to_html(md_path.read_text(encoding="utf-8"))
-    html_doc = f"""<!doctype html>
+    html_doc = fr"""<!doctype html>
 <html lang="ja">
 <head>
   <meta charset="utf-8">
@@ -206,4 +206,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
+

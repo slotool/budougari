@@ -9,6 +9,7 @@ from urllib.request import Request, urlopen
 
 import grape_formula
 import latest_grape_report_impl as report
+from latest_grape_report_impl import parse_individual_unit
 from latest_grape_report_overrides import write_outputs_with_grade
 
 
@@ -239,40 +240,6 @@ def extract_juggler_machines(source: str, latest_id: str) -> list[str]:
     return sorted(machines)
 
 
-def parse_individual_unit(source: str, machine: str, unit: int) -> dict[str, object] | None:
-    result: dict[str, object] = {"machine": machine, "unit": unit, "source": "unit"}
-    found = False
-    for table in report.parse_tables(source):
-        if len(table) < 2:
-            continue
-        header = [report.split_link(cell)[0] for cell in table[0]]
-        values = table[1]
-        if len(values) < len(header):
-            continue
-        h = report.header_map(header)
-        if {"機種", "差枚", "G数"}.issubset(h):
-            result.update(
-                {
-                    "machine": report.split_link(values[h["機種"]])[0] or machine,
-                    "diff": report.parse_int(values[h["差枚"]]),
-                    "games": report.parse_int(values[h["G数"]]),
-                    "payout_rate": report.parse_percent(values[h["出率"]]) if "出率" in h else None,
-                }
-            )
-            found = True
-        elif {"BB", "RB"}.issubset(h):
-            result.update(
-                {
-                    "bb": report.parse_int(values[h["BB"]]),
-                    "rb": report.parse_int(values[h["RB"]]),
-                    "combined_rate": report.parse_rate(values[h["合成"]]) if "合成" in h else None,
-                    "bb_rate": report.parse_rate(values[h["BB率"]]) if "BB率" in h else None,
-                    "rb_rate": report.parse_rate(values[h["RB率"]]) if "RB率" in h else None,
-                }
-            )
-    return result if found else None
-
-
 def report_candidates_resilient(
     source: str,
     tag_url: str,
@@ -310,17 +277,7 @@ def collect_hall_candidate(
     all_html = client.fetch(f"{report_url}?kishu=all&sort=num")
     all_rows = report.parse_all_units(all_html) if all_html.strip() else []
     by_key: dict[tuple[str, int], dict[str, object]] = {(r["machine"], r["unit"]): r for r in all_rows}
-    machines = sorted({
-        str(row["machine"])
-        for row in all_rows
-        if (
-            not isinstance(row.get("games"), int)
-            or (
-                row["games"] > 0
-                and any(not isinstance(row.get(key), int) for key in ("diff", "bb", "rb"))
-            )
-        )
-    })
+    machines = sorted({str(row["machine"]) for row in report.missing_grape_rows(all_rows)})
 
     if not all_rows:
         top_html = client.fetch(report_url)
@@ -347,16 +304,15 @@ def collect_hall_candidate(
         for row in report.parse_machine_units(machine_html, machine):
             key = (row["machine"], row["unit"])
             merged = by_key.get(key, {"machine": row["machine"], "unit": row["unit"]})
-            merged.update({k: v for k, v in row.items() if v is not None})
+            report.merge_missing(merged, row)
             by_key[key] = merged
 
+    if not all_rows and set(machines) - {key[0] for key in by_key}:
+        # If the all-units page was empty, every machine link is required.
+        return {"hall": hall["name"], "latest": latest, "rows": []}
+
     unresolved = sorted(
-        (
-            row for row in by_key.values()
-            if isinstance(row.get("games"), int)
-            and row["games"] > 0
-            and not isinstance(row.get("diff"), int)
-        ),
+        report.missing_diff_rows(list(by_key.values())),
         key=lambda row: (str(row["machine"]), int(row["unit"])),
     )
     for index, row in enumerate(unresolved, start=1):
@@ -374,9 +330,9 @@ def collect_hall_candidate(
                 continue
         unit_row = parse_individual_unit(unit_html, str(row["machine"]), unit)
         if unit_row:
-            row.update({key: value for key, value in unit_row.items() if value is not None})
+            report.merge_missing(row, unit_row)
         if index % 10 == 0 or index == len(unresolved):
-            print(f"負け台の個別差枚を補完中: {hall['name']} {index}/{len(unresolved)}")
+            print(f"台別の差枚・G数を補完中: {hall['name']} {index}/{len(unresolved)}")
 
     rows: list[dict[str, object]] = []
     for row in by_key.values():
@@ -396,23 +352,18 @@ def collect_hall_resilient(
     for latest in report_candidates_resilient(tag_html, hall["tag_url"], today)[:10]:
         result = collect_hall_candidate(client, hall, latest)
         if result["rows"]:
-            missing_diff = [
-                row for row in result["rows"]
-                if isinstance(row.get("games"), int)
-                and row["games"] > 0
-                and not isinstance(row.get("diff"), int)
-            ]
-            if missing_diff:
+            missing = report.missing_grape_rows(result["rows"])
+            if missing:
                 sample = ", ".join(
-                    f"{row['machine']}#{row['unit']}" for row in missing_diff[:8]
+                    f"{row['machine']}#{row['unit']}" for row in missing[:8]
                 )
                 reason = (
                     f"{latest['date']} {latest['url']} "
-                    f"missing_diff={len(missing_diff)} sample={sample}"
+                    f"missing={len(missing)} sample={sample}"
                 )
                 tried.append(reason)
                 print(
-                    "差枚未反映の掲載日をスキップして前の完全掲載日を確認します: "
+                    "差枚・G数・BB/RBが未取得のため前の完全掲載日を確認します: "
                     f"{hall['name']} {reason}"
                 )
                 continue

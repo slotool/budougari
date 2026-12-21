@@ -1,12 +1,83 @@
 import unittest
 from datetime import date
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import latest_grape_report_impl as report
 import run_latest_grapes as runner
 
 
 class MachinePageParserTests(unittest.TestCase):
+    def test_negative_notation_and_links_are_read_from_display_text_only(self) -> None:
+        for value in ("－ １，０３０枚", "−1,030", "▲1,030", "△1,030", "マイナス1,030", "&minus; 1,030"):
+            with self.subTest(value=value):
+                self.assertEqual(report.parse_int(value), -1030)
+        for parser in (report.parse_int, report.parse_percent, report.parse_rate):
+            self.assertIsNone(parser("-|||https://min-repo.com/123/?num=999"))
+        self.assertEqual(report.parse_int("0|||https://min-repo.com/123/?num=999"), 0)
+
+    def test_truncated_row_is_recovered_from_individual_page_with_negative_diff(self) -> None:
+        unit_list = """
+        <table><tr><th>機種</th><th>台番</th><th>差枚</th><th>G数</th><th>BB</th><th>RB</th></tr>
+        <tr><td>マイジャグラーV</td><td>1</td><td>0</td><td>3000</td><td>10</td><td>10</td></tr>
+        <tr><td>マイジャグラーV</td><td>2</td><td>−797</td></tr></table>"""
+        individual = """
+        <table><tr><th>機種</th><th>台番</th><th>差枚</th><th>G数</th><th>BB</th><th>RB</th></tr>
+        <tr><td>マイジャグラーV</td><td>2</td><td>−797</td><td>6600</td><td>20</td><td>22</td></tr>
+        </table>"""
+        client = Mock(delay_seconds=0)
+        client.fetch.return_value = unit_list
+        machine_client = Mock()
+        machine_client.fetch.side_effect = ["", individual]
+        with patch.object(report, "MinRepoClient", return_value=machine_client):
+            result = runner.collect_hall_candidate(client, {"name": "A"}, {"id": "9", "url": "https://min-repo.com/9/"})
+        self.assertEqual([(r["unit"], r["games"], r["diff"]) for r in result["rows"]], [(1, 3000, 0), (2, 6600, -797)])
+        self.assertIn("?num=2", machine_client.fetch.call_args_list[-1].args[0])
+        self.assertFalse(report.missing_grape_rows(result["rows"]))
+
+    def test_repair_does_not_overwrite_a_confirmed_zero_or_use_inconsistent_games(self) -> None:
+        rows = [{"machine": "マイジャグラーV", "unit": 1, "games": 1000, "diff": 0},
+                {"machine": "マイジャグラーV", "unit": 2, "games": 1000, "diff": None}]
+        client = Mock()
+        client.fetch.side_effect = ["""
+        <table><tr><th>台番</th><th>差枚</th><th>G数</th><th>BB</th><th>RB</th></tr>
+        <tr><td>1</td><td>-700</td><td>1000</td><td>1</td><td>1</td></tr>
+        <tr><td>2</td><td>-500</td><td>1500</td><td>1</td><td>1</td></tr></table>""", """
+        <table><tr><th>機種</th><th>台番</th><th>差枚</th><th>G数</th></tr>
+        <tr><td>マイジャグラーV</td><td>8</td><td>-500</td><td>1000</td></tr></table>"""]
+        report.fill_missing_diffs(client, {"id": "9"}, rows)
+        self.assertEqual(rows[0]["diff"], 0)
+        self.assertIsNone(rows[1]["diff"])
+        with self.assertRaises(RuntimeError):
+            report.require_complete_diffs(rows, "test")
+
+    def test_all_incomplete_candidates_fail_instead_of_exporting_partial_data(self) -> None:
+        latest = {"url": "https://min-repo.com/9/", "id": "9", "date": date(2026, 9, 18)}
+        good = {"machine": "マイジャグラーV", "unit": 1, "games": 1000, "diff": 0, "bb": 3, "rb": 4}
+        for missing in ("games", "diff", "bb", "rb"):
+            result = {"rows": [good, {**good, "unit": 2, missing: None}]}
+            with (
+                self.subTest(missing=missing),
+                patch.object(runner, "report_candidates_resilient", return_value=[latest]),
+                patch.object(runner, "collect_hall_candidate", return_value=result),
+                self.assertRaises(RuntimeError),
+            ):
+                runner.collect_hall_resilient(Mock(), {"name": "A", "tag_url": "test"}, date(2026, 9, 19))
+        self.assertFalse(report.missing_grape_rows([good, {"games": 0, "diff": None}]))
+
+    def test_fallback_rejects_a_day_missing_one_of_the_linked_machines(self) -> None:
+        client = Mock(delay_seconds=0)
+        client.fetch.side_effect = ["", """
+        <a href="/9/?kishu=マイジャグラーV">マイジャグラーV</a>
+        <a href="/9/?kishu=ゴーゴージャグラー３">ゴーゴージャグラー３</a>"""]
+        machine_client = Mock()
+        machine_client.fetch.side_effect = ["""
+        <table><tr><th>台番</th><th>差枚</th><th>G数</th><th>BB</th><th>RB</th></tr>
+        <tr><td>1</td><td>-700</td><td>1000</td><td>1</td><td>1</td></tr></table>""", ""]
+        with patch.object(report, "MinRepoClient", return_value=machine_client):
+            result = runner.collect_hall_candidate(client, {"name": "A"}, {"id": "9", "url": "https://min-repo.com/9/"})
+        self.assertEqual(machine_client.fetch.call_count, 2)
+        self.assertEqual(result["rows"], [])
+
     def test_report_is_refetched_after_auth_cookie_is_discovered(self) -> None:
         client = report.MinRepoClient(0)
         first = "<html><table><tr><td>-</td></tr></table><script>$.cookie('_d_a2', 'token')</script></html>"
@@ -104,7 +175,7 @@ class MachinePageParserTests(unittest.TestCase):
         complete = {
             "hall": "テスト店",
             "latest": candidates[1],
-            "rows": [{"machine": "マイジャグラーV", "unit": 1, "games": 1000, "diff": -500}],
+            "rows": [{"machine": "マイジャグラーV", "unit": 1, "games": 1000, "diff": -500, "bb": 3, "rb": 2}],
         }
 
         class FakeClient:

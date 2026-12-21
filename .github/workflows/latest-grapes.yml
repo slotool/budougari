@@ -10,13 +10,13 @@ on:
   push:
     branches:
       - main
-    # Parser or workflow changes refresh both the report and GitHub Pages.
     paths:
       - "run_latest_grapes.py"
       - "latest_grape_report_impl.py"
       - "latest_grape_report_overrides.py"
       - "test_latest_grape_report.py"
       - "build_site.py"
+      - "grape_formula.py"
       - "config.json"
   schedule:
     # GitHub may delay scheduled jobs by several hours. Start early and avoid

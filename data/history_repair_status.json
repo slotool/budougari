@@ -1,0 +1,12 @@
+{
+  "state": "complete",
+  "total_reports": 43,
+  "processed": 43,
+  "local_reports": 0,
+  "restored_negative_rows": 0,
+  "verified_zero_rows": 54,
+  "failed": [],
+  "missing_urls": [],
+  "incomplete_hall_dates": 0,
+  "updated_at": "2026-12-20T23:39:34.006683+09:00"
+}

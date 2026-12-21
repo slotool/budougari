@@ -20,6 +20,8 @@ on:
       - main
     paths:
       - "grape_history_report.py"
+      - "latest_grape_report_impl.py"
+      - "grape_formula.py"
       - "config.json"
       - ".github/workflows/grape-history.yml"
   schedule:
@@ -48,20 +50,29 @@ jobs:
           python-version: "3.12"
 
       - name: Collect and analyze grape history
-        run: >
-          python grape_history_report.py
-          --delay "${{ github.event.inputs.delay_seconds || '5' }}"
-          --min-games 0
-          --backfill-days "${{ github.event.inputs.backfill_days || '0' }}"
-          --max-new-reports "${{ github.event.inputs.max_new_reports || '20' }}"
+        id: collect
+        env:
+          DELAY: ${{ inputs.delay_seconds || '5' }}
+          BACKFILL_DAYS: ${{ inputs.backfill_days || '0' }}
+          BATCH_SIZE: ${{ inputs.max_new_reports || '20' }}
+        run: |
+          status=0
+          python grape_history_report.py --delay "$DELAY" --min-games 0 \
+            --backfill-days "$BACKFILL_DAYS" --max-new-reports "$BATCH_SIZE" || status=$?
+          if [[ "$status" -eq 2 ]] && ! git diff --quiet -- data/grape_history.csv reports/grape_history_analysis.md; then
+            echo "partial=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::One or more reports were unavailable. Saving complete reports only."
+          elif [[ "$status" -ne 0 ]]; then
+            exit "$status"
+          fi
 
       - name: Commit history outputs
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data reports site
+          git add data/grape_history.csv reports/grape_history_analysis.md site/grape_history_analysis.html
           git diff --cached --quiet || git commit -m "Update grape history analysis"
-          git pull --rebase -X theirs
+          git pull --rebase
           git push
 
       - uses: actions/configure-pages@v5
@@ -74,3 +85,7 @@ jobs:
       - uses: actions/deploy-pages@v4
         with:
           artifact_name: github-pages-${{ github.run_attempt }}
+
+      - name: Flag incomplete collection after saving available reports
+        if: steps.collect.outputs.partial == 'true'
+        run: exit 2

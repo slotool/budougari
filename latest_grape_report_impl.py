@@ -290,13 +290,16 @@ def split_link(cell: str) -> tuple[str, str | None]:
 def parse_int(value: Any) -> int | None:
     if value is None:
         return None
-    text = html.unescape(str(value)).strip()
+    # Linked cells use "display|||url"; an absent display must never yield
+    # a numeric report ID or unit number from the address.
+    text = html.unescape(split_link(str(value))[0]).strip()
     if not text or text == "-":
         return None
     negative = False
     if any(mark in text for mark in ("▲", "△", "マイナス")):
         negative = True
-    text = text.replace("−", "-").replace("－", "-").replace("▲", "").replace("△", "")
+    text = text.replace("−", "-").replace("－", "-").replace("▲", "").replace("△", "").replace("，", ",")
+    text = re.sub(r"-\s+(?=\d)", "-", text)
     text = text.replace("+", "").replace(",", "").replace("枚", "").replace("G", "").replace("マイナス", "")
     m = re.search(r"-?\d+", text)
     if not m:
@@ -310,14 +313,15 @@ def parse_int(value: Any) -> int | None:
 def parse_percent(value: Any) -> float | None:
     if value is None:
         return None
-    m = re.search(r"-?\d+(?:\.\d+)?", str(value).replace("−", "-").replace("－", "-"))
+    text = split_link(str(value))[0]
+    m = re.search(r"-?\d+(?:\.\d+)?", text.replace("−", "-").replace("－", "-"))
     return float(m.group(0)) if m else None
 
 
 def parse_rate(value: Any) -> float | None:
     if value is None:
         return None
-    text = str(value)
+    text = split_link(str(value))[0]
     if "/" in text:
         text = text.split("/", 1)[1]
     m = re.search(r"\d+(?:\.\d+)?", text.replace(",", ""))
@@ -385,8 +389,12 @@ def parse_all_units(source: str) -> list[dict[str, Any]]:
         if {"機種", "台番", "差枚", "G数"}.issubset(set(header)):
             h = header_map(header)
             for row in table[1:]:
-                if len(row) < len(header) or split_link(row[0])[0] in {"機種", "平均"}:
+                if len(row) <= max(h["機種"], h["台番"]) or split_link(row[0])[0] in {"機種", "平均"}:
                     continue
+                # Keep identifiable short rows so an absent trailing G count
+                # is retried instead of silently dropping the unit.
+                if len(row) < len(header):
+                    row = row + [""] * (len(header) - len(row))
                 machine = split_link(row[h["機種"]])[0]
                 if not is_juggler(machine):
                     continue
@@ -457,14 +465,19 @@ def parse_machine_units(source: str, machine: str) -> list[dict[str, Any]]:
             continue
         h = header_map(header)
         for row in table[1:]:
-            if len(row) < len(header) or split_link(row[0])[0] in {"台番", "平均"}:
+            if len(row) <= h["台番"] or split_link(row[0])[0] in {"台番", "平均"}:
                 continue
+            if len(row) < len(header):
+                row = row + [""] * (len(header) - len(row))
             unit = parse_int(split_link(row[h["台番"]])[0])
             if unit is None:
                 continue
             graph_row = graph_rows.get(unit, {})
             diff = parse_int(row[h["差枚"]])
             games = parse_int(row[h["G数"]])
+            if any(value is not None and graph_row.get(key) not in (None, value)
+                   for key, value in (("games", games), ("diff", diff))):
+                graph_row = {}
             selected_diff = diff if diff is not None else graph_row.get("diff")
             selected_games = games if games is not None else graph_row.get("games")
             payout_rate = parse_percent(row[h["出率"]]) if "出率" in h else None
@@ -491,6 +504,90 @@ def parse_machine_units(source: str, machine: str) -> list[dict[str, Any]]:
                 }
             )
     return rows
+
+
+def _needs_summary(row: dict[str, Any]) -> bool:
+    """Only a confirmed 0G unit can omit its net medal count."""
+    games = row.get("games")
+    return not isinstance(games, int) or games < 0 or (games > 0 and not isinstance(row.get("diff"), int))
+
+
+def missing_diff_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [row for row in rows if _needs_summary(row)]
+
+
+def missing_grape_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Unlike daily summaries, the latest estimates require bonus totals."""
+    return [
+        row for row in rows
+        if _needs_summary(row) or (row["games"] > 0 and any(not isinstance(row.get(k), int) for k in ("bb", "rb")))
+    ]
+
+
+def parse_individual_unit(source: str, machine: str, unit: int) -> dict[str, Any] | None:
+    result: dict[str, Any] = {"machine": machine, "unit": unit, "source": "unit"}
+    found = False
+    for table in parse_tables(source):
+        if len(table) < 2:
+            continue
+        h = header_map(table[0])
+        values = table[1]
+        if len(values) < len(table[0]):
+            values = values + [""] * (len(table[0]) - len(values))
+        if "台番" in h and parse_int(values[h["台番"]]) != unit:
+            continue
+        if "機種" in h and split_link(values[h["機種"]])[0] not in ("", machine):
+            continue
+        if {"機種", "差枚", "G数"}.issubset(h):
+            result.update(diff=parse_int(values[h["差枚"]]), games=parse_int(values[h["G数"]]),
+                          payout_rate=parse_percent(values[h["出率"]]) if "出率" in h else None)
+            found = True
+        if {"BB", "RB"}.issubset(h):
+            result.update(bb=parse_int(values[h["BB"]]), rb=parse_int(values[h["RB"]]))
+            for label, key in (("合成", "combined_rate"), ("BB率", "bb_rate"), ("RB率", "rb_rate")):
+                result[key] = parse_rate(values[h[label]]) if label in h else None
+    return result if found else None
+
+
+def merge_missing(row: dict[str, Any], fetched: dict[str, Any]) -> None:
+    """Only join compatible measurements; a reported zero is never a gap."""
+    if (row["machine"], row["unit"]) != (fetched["machine"], fetched["unit"]):
+        return
+    if any(row.get(k) is not None and fetched.get(k) not in (None, row[k])
+           for k in ("diff", "games", "bb", "rb")):
+        return
+    row.update({k: value for k, value in fetched.items() if value is not None and row.get(k) is None})
+
+
+def fill_missing_diffs(client: MinRepoClient, latest: dict[str, Any],
+                       rows: list[dict[str, Any]], *, machine_pages: bool = True) -> None:
+    """Recover exact signed values, never infer them from rounded payout rates."""
+    by_key = {(row["machine"], row["unit"]): row for row in rows}
+    if machine_pages:
+        for machine in sorted({row["machine"] for row in missing_diff_rows(rows)}):
+            try:
+                source = client.fetch(f"{BASE_URL}/{latest['id']}/?kishu={quote(machine)}")
+            except RuntimeError:
+                continue
+            for fetched in parse_machine_units(source, machine):
+                row = by_key.get((machine, fetched["unit"]))
+                if row is not None:
+                    merge_missing(row, fetched)
+    for row in missing_diff_rows(rows):
+        try:
+            source = client.fetch(f"{BASE_URL}/{latest['id']}/?num={row['unit']}")
+        except RuntimeError:
+            continue
+        fetched = parse_individual_unit(source, row["machine"], row["unit"])
+        if fetched:
+            merge_missing(row, fetched)
+
+
+def require_complete_diffs(rows: list[dict[str, Any]], context: str) -> None:
+    missing = missing_diff_rows(rows)
+    if not rows or missing:
+        sample = ", ".join(str(row["unit"]) for row in missing[:8])
+        raise RuntimeError(f"差枚/G数が未取得のため保存を保留: {context} / rows={len(rows)} missing={len(missing)} units={sample}")
 
 
 def estimate_grape(row: dict[str, Any]) -> dict[str, Any]:
@@ -547,9 +644,14 @@ def collect_hall(client: MinRepoClient, hall: dict[str, str], today: date) -> di
         for row in parse_machine_units(client.fetch(machine_url), machine):
             key = (row["machine"], row["unit"])
             merged = by_key.get(key, {"machine": row["machine"], "unit": row["unit"]})
-            merged.update({k: v for k, v in row.items() if v is not None})
+            merge_missing(merged, row)
             by_key[key] = merged
 
+    values = list(by_key.values())
+    fill_missing_diffs(client, latest, values, machine_pages=False)
+    require_complete_diffs(values, all_url)
+    if missing_grape_rows(values):
+        raise RuntimeError(f"BB/RBが未取得のため保存を保留: {all_url}")
     rows = []
     for row in by_key.values():
         row.update(estimate_grape(row))
