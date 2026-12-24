@@ -2,11 +2,11 @@
   "state": "complete",
   "total_reports": 0,
   "processed": 0,
-  "local_reports": 0,
+  "local_reports": 3,
   "restored_negative_rows": 0,
   "verified_zero_rows": 0,
   "failed": [],
   "missing_urls": [],
   "incomplete_hall_dates": 0,
-  "updated_at": "2026-12-24T11:54:23.200702+09:00"
+  "updated_at": "2026-12-25T06:26:23.270233+09:00"
 }
