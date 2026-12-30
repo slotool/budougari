@@ -1,5 +1,3 @@
-state=running
-batch=2
-rows_before=176018
-rows_after=176018
-updated_at=2026-12-30T22:28:56Z
+state=complete
+incomplete_hall_dates=0
+updated_at=2026-12-30T22:29:02Z
